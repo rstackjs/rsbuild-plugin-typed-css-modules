@@ -9,6 +9,7 @@
  * Copyright 2018 SEEK
  * https://github.com/seek-oss/css-modules-typescript-loader/blob/master/LICENSE
  */
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CSSModules, Rspack } from '@rsbuild/core';
@@ -166,11 +167,65 @@ const makeDoneHandlers = (
   success: () => callback(null, content, ...rest),
 });
 
+const RETRYABLE_RENAME_ERRORS = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const MAX_RENAME_RETRIES = 5;
+
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.promises.rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      const shouldRetry =
+        process.platform === 'win32' &&
+        code !== undefined &&
+        RETRYABLE_RENAME_ERRORS.has(code) &&
+        attempt < MAX_RENAME_RETRIES;
+
+      if (!shouldRetry) {
+        throw error;
+      }
+
+      await sleep(10 * 2 ** attempt);
+    }
+  }
+}
+
+export async function writeFileAtomic(
+  filename: string,
+  content: string,
+): Promise<void> {
+  const tempFilename = `${filename}.${process.pid}.${randomUUID()}.tmp`;
+
+  try {
+    await fs.promises.writeFile(tempFilename, content, {
+      encoding: 'utf-8',
+      flag: 'wx',
+    });
+    await renameWithRetry(tempFilename, filename);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+      await fs.promises.unlink(tempFilename).catch(() => {});
+    }
+    throw error;
+  }
+}
+
 const makeFileHandlers = (filename: string) => ({
   read: (handler: ReadFileHandler) =>
     fs.readFile(filename, { encoding: 'utf-8' }, handler),
-  write: (content: string, handler: WriteFileHandler) =>
-    fs.writeFile(filename, content, { encoding: 'utf-8' }, handler),
+  write: (content: string, handler: WriteFileHandler) => {
+    writeFileAtomic(filename, content).then(
+      () => handler(null),
+      (error) => handler(error as NodeJS.ErrnoException),
+    );
+  },
 });
 
 const extractLocalExports = (content: string) => {
